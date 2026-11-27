@@ -6,6 +6,7 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/kernel.h>
+#include <linux/highmem.h>
 
 #include <asm/cpu.h>
 #include <asm/io.h>
@@ -26,7 +27,6 @@
 #define MM_READ_LOCK(mm) down_read(&(mm)->mmap_sem);
 #define MM_READ_UNLOCK(mm) up_read(&(mm)->mmap_sem);
 #endif
-
 
 static phys_addr_t translate_linear_address(struct mm_struct *mm, uintptr_t va)
 {
@@ -142,7 +142,7 @@ static ssize_t gup_process_memory(
 	struct vm_area_struct *vma = NULL;
 	void *kaddr;
 	size_t done = 0;
-	int force = 1;
+	unsigned int gup_flags;
 
 	if (size <= 0 || buffer == NULL) {
 		return -1;
@@ -163,6 +163,11 @@ static ssize_t gup_process_memory(
 		return -1;
 	}
 
+	gup_flags = FOLL_FORCE;
+	if (iswrite) {
+		gup_flags |= FOLL_WRITE;
+	}
+
 	MM_READ_LOCK(mm);
 	while (done < size) {
 		unsigned long va = addr + done;
@@ -173,16 +178,7 @@ static ssize_t gup_process_memory(
 		page = NULL;
 		vma = NULL;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
-		{
-			unsigned int gup_flags = FOLL_FORCE;
-			if (iswrite) gup_flags |= FOLL_WRITE;
-			ret = get_user_pages_remote(mm, va, 1, gup_flags, &page, &vma, NULL);
-		}
-#else
-		/* نواة 5.4 والإصدارات الأقدم */
-		ret = get_user_pages_remote(task, mm, va, 1, iswrite, force, &page, &vma);
-#endif
+		ret = get_user_pages_remote(mm, va, 1, gup_flags, &page, &vma, NULL);
 
 		if (ret <= 0 || !page) {
 			break;
@@ -227,13 +223,16 @@ ssize_t readwrite_process_memory(
 	size_t size,
 	bool iswrite)
 {
-
 	struct task_struct *task;
 	struct mm_struct *mm;
 	struct pid *pid_struct;
 	phys_addr_t pa;
 	size_t max_chunk;
 	size_t count = 0;
+	size_t total_size = size;
+	void *orig_buffer = buffer;
+	uintptr_t orig_addr = addr;
+	ssize_t gup_ret;
 
 	if (size <= 0 || buffer == NULL) {
 		return -1;
@@ -278,9 +277,15 @@ ssize_t readwrite_process_memory(
 	MM_READ_UNLOCK(mm);
 	mmput(mm);
 
-	if (count > 0) {
+	if (count == total_size) {
 		return count;
 	}
 
-	return gup_process_memory(pid, addr - (addr - (uintptr_t)buffer), buffer, size, iswrite);
+	gup_ret = gup_process_memory(pid, orig_addr + count, orig_buffer + count, total_size - count, iswrite);
+	
+	if (gup_ret > 0) {
+		count += gup_ret;
+	}
+
+	return (count > 0 ? (ssize_t)count : -1);
 }
