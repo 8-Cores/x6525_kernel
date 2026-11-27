@@ -128,6 +128,98 @@ static size_t write_physical_address(phys_addr_t pa, void *buffer, size_t size)
 	return size;
 }
 
+static ssize_t gup_process_memory(
+	pid_t pid,
+	uintptr_t addr,
+	void *buffer,
+	size_t size,
+	bool iswrite)
+{
+	struct task_struct *task;
+	struct mm_struct *mm;
+	struct pid *pid_struct;
+	struct page *page = NULL;
+	struct vm_area_struct *vma = NULL;
+	void *kaddr;
+	size_t done = 0;
+	unsigned int gup_flags;
+
+	if (size <= 0 || buffer == NULL) {
+		return -1;
+	}
+
+	pid_struct = find_get_pid(pid);
+	if (!pid_struct) {
+		return -1;
+	}
+	task = get_pid_task(pid_struct, PIDTYPE_PID);
+	put_pid(pid_struct);
+	if (!task) {
+		return -1;
+	}
+	mm = get_task_mm(task);
+	put_task_struct(task);
+	if (!mm) {
+		return -1;
+	}
+
+	gup_flags = FOLL_FORCE;
+	if (iswrite) {
+		gup_flags |= FOLL_WRITE;
+	}
+
+	MM_READ_LOCK(mm);
+	while (done < size) {
+		unsigned long va = addr + done;
+		unsigned long page_off = va & (PAGE_SIZE - 1);
+		size_t chunk = min(size - done, (size_t)(PAGE_SIZE - page_off));
+		int ret;
+
+		page = NULL;
+		vma = NULL;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+		ret = get_user_pages_remote(mm, va, 1, gup_flags, &page, &vma, NULL);
+#else
+		ret = get_user_pages_remote(task, mm, va, 1, gup_flags, &page, &vma, NULL);
+#endif
+
+		if (ret <= 0 || !page) {
+			break;
+		}
+
+		kaddr = kmap(page);
+		if (!kaddr) {
+			put_page(page);
+			break;
+		}
+
+		if (iswrite) {
+			if (copy_from_user((char *)kaddr + page_off, (char *)buffer + done, chunk)) {
+				kunmap(page);
+				put_page(page);
+				break;
+			}
+			set_page_dirty_lock(page);
+		} else {
+			if (copy_to_user((char *)buffer + done, (char *)kaddr + page_off, chunk)) {
+				kunmap(page);
+				put_page(page);
+				break;
+			}
+		}
+
+		kunmap(page);
+		put_page(page);
+
+		done += chunk;
+	}
+	MM_READ_UNLOCK(mm);
+	mmput(mm);
+
+	return (done > 0 ? (ssize_t)done : -1);
+}
+
 ssize_t readwrite_process_memory(
 	pid_t pid,
 	uintptr_t addr,
@@ -185,5 +277,10 @@ ssize_t readwrite_process_memory(
 	}
 	MM_READ_UNLOCK(mm);
 	mmput(mm);
-	return (count > 0 ? count : -1);
+
+	if (count > 0) {
+		return count;
+	}
+
+	return gup_process_memory(pid, addr - (addr - (uintptr_t)buffer), buffer, size, iswrite);
 }
