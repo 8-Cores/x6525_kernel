@@ -139,7 +139,6 @@ static ssize_t gup_process_memory(
 	struct mm_struct *mm;
 	struct pid *pid_struct;
 	struct page *page = NULL;
-	struct vm_area_struct *vma = NULL;
 	void *kaddr;
 	size_t done = 0;
 	unsigned int gup_flags;
@@ -158,8 +157,8 @@ static ssize_t gup_process_memory(
 		return -1;
 	}
 	mm = get_task_mm(task);
-	put_task_struct(task);
 	if (!mm) {
+		put_task_struct(task);
 		return -1;
 	}
 
@@ -176,9 +175,12 @@ static ssize_t gup_process_memory(
 		int ret;
 
 		page = NULL;
-		vma = NULL;
 
-		ret = get_user_pages_remote(mm, va, 1, gup_flags, &page, &vma, NULL);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+		ret = get_user_pages_remote(mm, va, 1, gup_flags, &page, NULL, NULL);
+#else
+		ret = get_user_pages_remote(task, mm, va, 1, gup_flags, &page, NULL, NULL);
+#endif
 
 		if (ret <= 0 || !page) {
 			break;
@@ -212,6 +214,7 @@ static ssize_t gup_process_memory(
 	}
 	MM_READ_UNLOCK(mm);
 	mmput(mm);
+	put_task_struct(task);
 
 	return (done > 0 ? (ssize_t)done : -1);
 }
