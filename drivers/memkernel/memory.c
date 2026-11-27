@@ -142,7 +142,7 @@ static ssize_t gup_process_memory(
 	struct vm_area_struct *vma = NULL;
 	void *kaddr;
 	size_t done = 0;
-	unsigned int gup_flags;
+	int force = 1;
 
 	if (size <= 0 || buffer == NULL) {
 		return -1;
@@ -163,11 +163,6 @@ static ssize_t gup_process_memory(
 		return -1;
 	}
 
-	gup_flags = FOLL_FORCE;
-	if (iswrite) {
-		gup_flags |= FOLL_WRITE;
-	}
-
 	MM_READ_LOCK(mm);
 	while (done < size) {
 		unsigned long va = addr + done;
@@ -179,9 +174,14 @@ static ssize_t gup_process_memory(
 		vma = NULL;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
-		ret = get_user_pages_remote(mm, va, 1, gup_flags, &page, &vma, NULL);
+		{
+			unsigned int gup_flags = FOLL_FORCE;
+			if (iswrite) gup_flags |= FOLL_WRITE;
+			ret = get_user_pages_remote(mm, va, 1, gup_flags, &page, &vma, NULL);
+		}
 #else
-		ret = get_user_pages_remote(task, mm, va, 1, gup_flags, &page, &vma, NULL);
+		/* نواة 5.4 والإصدارات الأقدم */
+		ret = get_user_pages_remote(task, mm, va, 1, iswrite, force, &page, &vma);
 #endif
 
 		if (ret <= 0 || !page) {
