@@ -12,6 +12,8 @@
 #include <linux/miscdevice.h>
 #include <linux/uaccess.h>
 #include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/errno.h>
 #include "comm.h"
 #include "memory.h"
 #include "process.h"
@@ -19,7 +21,6 @@
 #define DEVICE_NAME "phmeop"
 
 static DEFINE_MUTEX(driver_mutex);
-
 
 static int dispatch_open(struct inode *node, struct file *file) {
 	if (!mutex_trylock(&driver_mutex))
@@ -36,42 +37,90 @@ static long dispatch_ioctl(struct file *const file, unsigned int const cmd, unsi
 {
 	struct CopyMemory cm;
 	struct ModuleBase mb;
+	struct ModuleMaps maps;
 	char name[0x100] = {0};
 
 	switch (cmd)
 	{
 	case OP_READ_MEM:
 	{
-		if (copy_from_user(&cm, (void __user *)arg, sizeof(cm)) != 0) {
-			return -1;
-		}
+		if (copy_from_user(&cm, (void __user *)arg, sizeof(cm)) != 0)
+			return -EFAULT;
 		return readwrite_process_memory(cm.pid, cm.addr, cm.buffer, cm.size, false);
 	}
 	case OP_WRITE_MEM:
 	{
-		if (copy_from_user(&cm, (void __user *)arg, sizeof(cm)) != 0) {
-			return -1;
-		}
+		if (copy_from_user(&cm, (void __user *)arg, sizeof(cm)) != 0)
+			return -EFAULT;
 		return readwrite_process_memory(cm.pid, cm.addr, cm.buffer, cm.size, true);
 	}
 	case OP_MODULE_BASE:
 	{
-		if (copy_from_user(&mb, (void __user *)arg, sizeof(mb)) != 0 || copy_from_user(name, (void __user *)mb.name, sizeof(name) - 1) != 0) {
-			return -1;
-		}
+		if (copy_from_user(&mb, (void __user *)arg, sizeof(mb)) != 0)
+			return -EFAULT;
+		if (strncpy_from_user(name, (void __user *)mb.name, sizeof(name)) < 0)
+			return -EFAULT;
 		mb.base = get_module_base(mb.pid, name);
-		if (copy_to_user((void __user *)arg, &mb, sizeof(mb)) != 0) {
-			return -1;
+		if (copy_to_user((void __user *)arg, &mb, sizeof(mb)) != 0)
+			return -EFAULT;
+		break;
+	}
+	case OP_MODULE_MAPS:
+	{
+		struct ModuleMapEntry *entries = NULL;
+		size_t copied;
+		size_t total = 0;
+		long name_len;
+		int ret;
+
+		if (copy_from_user(&maps, (void __user *)arg, sizeof(maps)) != 0)
+			return -EFAULT;
+
+		if (!maps.name || maps.capacity > MEMKERNEL_MAX_MODULE_MAPS ||
+		    (maps.capacity && !maps.entries))
+			return -EINVAL;
+
+		name_len = strncpy_from_user(name, (void __user *)maps.name, sizeof(name));
+		if (name_len < 0)
+			return -EFAULT;
+		if (name_len == 0 || name_len >= sizeof(name))
+			return -ENAMETOOLONG;
+
+		if (maps.capacity) {
+			entries = kcalloc(maps.capacity, sizeof(*entries), GFP_KERNEL);
+			if (!entries)
+				return -ENOMEM;
 		}
+
+		ret = get_module_maps(maps.pid, name, entries, maps.capacity, &total);
+		if (ret < 0) {
+			kfree(entries);
+			return ret;
+		}
+
+		copied = min(total, maps.capacity);
+		if (copied && copy_to_user((void __user *)maps.entries, entries,
+					   copied * sizeof(*entries))) {
+			kfree(entries);
+			return -EFAULT;
+		}
+
+		kfree(entries);
+		maps.count = total;
+		if (copy_to_user((void __user *)arg, &maps, sizeof(maps)) != 0)
+			return -EFAULT;
+
+		if (total > maps.capacity)
+			return -ENOSPC;
 		break;
 	}
 	default:
-		break;
+		return -ENOTTY;
 	}
 	return 0;
 }
 
-static struct file_operations dispatch_functions = {
+static const struct file_operations dispatch_functions = {
 	.owner = THIS_MODULE,
 	.open = dispatch_open,
 	.release = dispatch_close,
